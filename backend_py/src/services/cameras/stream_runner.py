@@ -7,8 +7,11 @@ import threading
 
 import event_emitter as events
 
+from backend_py.src.models import StreamEncodeTypeEnum, StreamTypeEnum
+
 from .stream_engines.base_stream_engine import BaseStreamEngine
 from .stream_engines.gstreamer_stream_engine import GStreamerProcessEngine
+from .stream_engines.mono_jpeg_stream_engine import MonoJpegStreamEngine
 from .stream_engines.stream import Stream
 from .stream_engines.synchronized_stream_engine import SynchronizedStreamEngine
 
@@ -40,6 +43,14 @@ class StreamRunner(events.EventEmitter):
                 "Multiple streams detected: Using SynchronizedStreamEngine."
             )
             return SynchronizedStreamEngine(self.streams, self._on_engine_error)
+        stream = self.streams[0]
+        if (
+            stream.encode_type == StreamEncodeTypeEnum.MJPG
+            and stream.stream_type == StreamTypeEnum.UDP
+        ):
+            # HACK (software AE testing): no GStreamer, so the frames reach the AE
+            self.logger.info("Single MJPEG UDP stream: Using MonoJpegStreamEngine.")
+            return MonoJpegStreamEngine(self.streams, self._on_engine_error)
         else:
             self.logger.info("Single stream detected: Using GStreamerProcessEngine.")
             return GStreamerProcessEngine(self.streams, self._on_engine_error)

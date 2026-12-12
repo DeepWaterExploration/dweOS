@@ -2,14 +2,19 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime
 
 from backend_py.src.models import StreamEncodeTypeEnum, StreamTypeEnum
 from backend_py.src.services.recordings import RecordingsService
 
+from ..synchronized_camera import CopiedFrame
 from .base_stream_engine import BaseStreamEngine
 from .stream import Stream
+
+
+MULTIPART_BOUNDARY = "dwejpegtap"
 
 
 class GStreamerPipelineBuilder:
@@ -18,14 +23,31 @@ class GStreamerPipelineBuilder:
     """
 
     @classmethod
-    def build(cls, stream: Stream) -> str:
+    def build(cls, stream: Stream, tap_jpeg: bool = False) -> str:
         source = cls._build_source(stream)
         caps = GStreamerPipelineBuilder._construct_caps(stream)
         payload = GStreamerPipelineBuilder._build_payload(stream)
         sink = GStreamerPipelineBuilder._build_sink(
             stream, RecordingsService.BASE_PATH, RecordingsService.SPLIT_DURATION_S
         )
+        if tap_jpeg and cls.can_tap_jpeg(stream):
+            # HACK (software AE testing): tee the camera JPEGs to stdout as
+            # multipart so the backend can meter them. The leaky queue drops
+            # frames instead of stalling the stream if the reader falls behind
+            return (
+                f"{source} ! {caps} ! tee name=jpegtap "
+                f"jpegtap. ! queue ! {payload} ! {sink} "
+                "jpegtap. ! queue leaky=downstream max-size-buffers=2 ! "
+                f"multipartmux boundary={MULTIPART_BOUNDARY} ! fdsink fd=1"
+            )
         return f"{source} ! {caps} ! {payload} ! {sink}"
+
+    @staticmethod
+    def can_tap_jpeg(stream: Stream) -> bool:
+        return stream.encode_type in (
+            StreamEncodeTypeEnum.MJPG,
+            StreamEncodeTypeEnum.SOFTWARE_H264,
+        )
 
     @staticmethod
     def _get_format(stream: Stream) -> str:
@@ -137,6 +159,11 @@ class GStreamerProcessEngine(BaseStreamEngine):
 
         self._process: subprocess.Popen | None = None
         self._error_thread: threading.Thread | None = None
+        self._tap_thread: threading.Thread | None = None
+        # HACK (software AE testing): only one stream can own stdout
+        self._tap_jpeg = len(streams) == 1 and GStreamerPipelineBuilder.can_tap_jpeg(
+            streams[0]
+        )
         self._lock = threading.RLock()
         self.started = False
 
@@ -157,18 +184,25 @@ class GStreamerProcessEngine(BaseStreamEngine):
         has_recording_stream = any(
             stream.stream_type == StreamTypeEnum.RECORDING for stream in self.streams
         )
+        args = ["gst-launch-1.0"]
+        if has_recording_stream:
+            args.append("-e")  # EOS on shutdown
+        if self._tap_jpeg:
+            # -q keeps gst-launch's progress messages out of the frame data
+            args.append("-q")
         self._process = subprocess.Popen(
-            [
-                "gst-launch-1.0",
-                f"{'-e' if has_recording_stream else ''}",  # EOS on shutdown
-                *pipeline_str.split(" "),
-            ],
-            stdout=subprocess.DEVNULL,
+            [*args, *pipeline_str.split(" ")],
+            stdout=subprocess.PIPE if self._tap_jpeg else subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
         self._error_thread = threading.Thread(target=self._monitor_stderr)
         self._error_thread.start()
+        if self._tap_jpeg:
+            self._tap_thread = threading.Thread(
+                target=self._read_jpeg_tap, args=(self._process,), daemon=True
+            )
+            self._tap_thread.start()
 
     def stop(self) -> None:
         with self._lock:
@@ -204,8 +238,55 @@ class GStreamerProcessEngine(BaseStreamEngine):
                 self._process = None
 
     def _construct_pipeline(self) -> str:
-        parts = [GStreamerPipelineBuilder.build(s) for s in self.streams]
+        parts = [
+            GStreamerPipelineBuilder.build(s, tap_jpeg=self._tap_jpeg)
+            for s in self.streams
+        ]
         return " ".join(parts)
+
+    def _read_jpeg_tap(self, process: subprocess.Popen) -> None:
+        """
+        HACK (software AE testing): parse the multipart JPEGs on stdout and emit
+        each one as a single-frame "frames" event, like the synchronized engine
+        """
+        # stderr is text mode, stdout must be read as bytes
+        stdout = process.stdout.buffer if process.stdout else None  # type: ignore[union-attr]
+        if stdout is None:
+            return
+        stream = self.streams[0]
+        marker = f"--{MULTIPART_BOUNDARY}".encode()
+        try:
+            while True:
+                line = stdout.readline()
+                if not line:
+                    break
+                if line.strip() != marker:
+                    continue  # resync on the next boundary
+                length = None
+                while True:
+                    header = stdout.readline()
+                    if not header or not header.strip():
+                        break
+                    name, _, value = header.decode("latin-1").partition(":")
+                    if name.strip().lower() == "content-length":
+                        length = int(value.strip())
+                if length is None:
+                    continue
+                data = stdout.read(length)
+                if len(data) < length:
+                    break
+                frame = CopiedFrame(
+                    data=data,
+                    width=stream.width,
+                    height=stream.height,
+                    pixel_format=0,
+                    # Arrival time, not capture time. The AE only uses it to
+                    # skip frames from before its last write
+                    timestamp_us=time.monotonic_ns() // 1000,
+                )
+                self.emit("frames", [frame])
+        except Exception:
+            self.logger.exception("JPEG tap reader failed")
 
     def _monitor_stderr(self) -> None:
         error_block = []

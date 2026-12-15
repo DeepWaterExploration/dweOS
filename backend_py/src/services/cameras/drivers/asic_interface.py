@@ -339,7 +339,9 @@ class ASICInterface:
             size = 4
 
             # address, data, dummy read
-            ctrl_data = struct.pack("<HBB", addr, 0, 0)
+            ctrl_data = ctypes.create_string_buffer(
+                struct.pack("<HBB", addr, 0, 0), size
+            )
 
             ret = self.camera.uvc_get_ctrl(unit.value, selector.value, ctrl_data, size)
 

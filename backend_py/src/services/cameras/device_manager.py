@@ -543,14 +543,25 @@ class DeviceManager(events.EventEmitter):
         """
         Internal code to monitor devices for changes
         """
-        devices_info = await self._get_devices([], True)
+        devices_info: list[DeviceInfo] = []
+        is_initial = True
 
         while self._is_monitoring:
+            try:
+                # get the list of devices and update the internal array
+                devices_info = await self._get_devices(devices_info, is_initial)
+                is_initial = False
+                self._release_orphaned_devices()
+            except Exception:
+                # This task is the only thing that discovers devices: if it dies,
+                # no device is ever added or removed again. Log and keep going.
+                self.logger.exception("Device monitor pass failed")
+                # Resync with the devices actually added before the failure, so the
+                # next pass neither re-creates them nor misses them
+                devices_info = [device.device_info for device in self.devices]
+
             # do not overload the bus
             await asyncio.sleep(1)
-            # get the list of devices and update the internal array
-            devices_info = await self._get_devices(devices_info)
-            self._release_orphaned_devices()
 
     def _can_record(self) -> bool:
         """

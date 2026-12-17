@@ -7,11 +7,13 @@ and device settings management
 """
 
 import contextlib
+import errno
 import logging
 import threading
 from typing import Any
 
 import event_emitter as events
+from linuxpy.ioctl import ioctl
 from linuxpy.video import device
 
 from backend_py.src.models import (
@@ -311,7 +313,24 @@ class Device(events.EventEmitter):
     def load_settings(self, saved_device: SavedDeviceModel) -> None:
         self.logger.info("Loading device settings")
 
+        # A manual control is inactive while its auto mode is on (e.g. White Balance
+        # Temperature with auto white balance), and the camera refuses writes to it.
+        # The saved value is only a reading of what the auto mode chose, so skip it.
+        skipped = []
         for control in saved_device.controls:
+            if self._is_control_inactive(control.control_id):
+                self.logger.debug(f"Control inactive: {control.name}")
+                skipped.append(control)
+                continue
+            self.set_pu(control.control_id, control.value)
+
+        # Saved controls are in ID order, which does not always put an auto mode
+        # before the manual control it locks (Focus, Automatic has a higher ID than
+        # Focus, Absolute). Now that the auto modes are restored, retry the skipped.
+        for control in skipped:
+            if self._is_control_inactive(control.control_id):
+                self.logger.debug(f"Not restoring {control.name}: control is inactive")
+                continue
             self.set_pu(control.control_id, control.value)
 
         self.configure_stream(
@@ -330,6 +349,28 @@ class Device(events.EventEmitter):
     def unconfigure_stream(self) -> None:
         self.stream_runner.stop()
         self.logger.info(self._fmt_log("Stream stopped"))
+
+    def _is_control_inactive(self, control_id: int) -> bool:
+        """
+        Whether a V4L2 control is inactive right now, so the camera refuses writes.
+
+        linuxpy reads the control flags once, when the device is opened, so they become
+        stale when an auto mode changes. Here, we ask the driver for the live flags.
+
+        (Similar to how we planned to handle this before we scrapped it)
+        """
+        if control_id < 0:
+            return False  # DWE control, not a V4L2 one
+
+        query = device.raw.v4l2_query_ext_ctrl()
+        query.id = control_id
+        try:
+            ioctl(self.v4l2_device, device.IOC.QUERY_EXT_CTRL, query)
+        except OSError:
+            # Unknown control: let set_pu report it later
+            # Technically unideal but should be sufficient
+            return False
+        return bool(query.flags & device.ControlFlag.INACTIVE)
 
     def get_pu(self, control_id: int) -> int | None:
         if not self.v4l2_device.controls:
@@ -375,13 +416,28 @@ class Device(events.EventEmitter):
                             return True
             return False  # in case the id does not exist in controls
 
-        control = self.v4l2_device.controls[control_id]
+        control = self.v4l2_device.controls.get(control_id)
+        if control is None:
+            # e.g. a saved control that this camera (or its firmware) does not have
+            self.logger.warning(f"Unknown control id {control_id}; not setting it")
+            return False
 
         try:
             control.value = value
-        except (AttributeError, PermissionError) as e:
+        except AttributeError as e:
             # Usually happens when the parameter can no longer be written to (disabled)
             self.logger.debug(f"Error setting control value ({control.name}): {e}")
+            return False
+        except OSError as e:
+            # The kernel or the camera rejected the value. Writing a manual control
+            # while its auto mode seemingly gives EACCES on some kernels.
+            # Can be either a PermissionError or a base OSError.
+            level = (
+                logging.DEBUG
+                if e.errno in (errno.EACCES, errno.EILSEQ)
+                else logging.WARNING
+            )
+            self.logger.log(level, f"Error setting control value ({control.name}): {e}")
             return False
         for ctrl in self.controls:
             if ctrl.control_id == control_id:

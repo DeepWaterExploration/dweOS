@@ -3,6 +3,8 @@ name: Preview Release
 # Publish every PR to Cloud Storage at pr-<number>/release.tar.gz,
 # so a customer can install an unmerged feature with:
 #   curl -s .../install.sh | sudo bash -s preview-pr-<number>
+# and the BlueOS extension image to Docker Hub at
+# deepwaterexploration/dwe_os_2:preview-pr-<number>.
 # Every push to the PR rebuilds the preview. Closing the PR deletes it.
 on:
   push:
@@ -79,10 +81,63 @@ jobs:
           path: release.tar.gz
           retention-days: 1
 
-  # Never runs the PR's code, so it can hold a write token and the Google
-  # Cloud credential
-  publish:
+  # Builds the BlueOS extension image from the release archive. Runs the PR's
+  # Dockerfile, so it gets no Docker Hub credential: it saves the image as an
+  # OCI archive and publish pushes it.
+  build-docker:
     needs: build
+    runs-on: ubuntu-22.04-arm
+    concurrency:
+      group: preview-docker-build-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+
+      # Use the release that build made, so the image has the same preview
+      # version
+      - name: "Download release archive"
+        uses: actions/download-artifact@v4
+        with:
+          name: release
+
+      - name: "Extract release archive"
+        run: tar -xzf release.tar.gz
+
+      - name: "Set up Docker Buildx"
+        uses: docker/setup-buildx-action@v4
+        with:
+          platforms: linux/arm/v7,linux/arm64
+
+      # Keep in sync with blueos.yml
+      - name: "Build Docker image"
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/arm64,linux/arm/v7
+          outputs: type=oci,dest=image.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: "Upload Docker image"
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar
+          retention-days: 1
+          # The layers are already compressed
+          compression-level: 0
+
+  # Never runs the PR's code, so it can hold a write token and the Google
+  # Cloud and Docker Hub credentials
+  publish:
+    needs: [build, build-docker]
+    # Publish the release archive even if the Docker image did not build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-22.04
     # Shared with cleanup and never cancelled, so a preview is not left half
     # published
@@ -101,6 +156,8 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
       PREVIEW_BUCKET: ${{ vars.PREVIEW_BUCKET }}
       NAME: ${{ needs.build.outputs.name }}
+      DOCKER_REPO: deepwaterexploration/dwe_os_2
+      DOCKER_BUILT: ${{ needs.build-docker.result == 'success' }}
 
     steps:
       - name: "Download release archive"
@@ -162,6 +219,41 @@ jobs:
 
           echo "Published \`${TAG}\` (\`${VERSION}\`)" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: "Download Docker image"
+        if: steps.wanted.outputs.wanted == 'true' && env.DOCKER_BUILT == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: "Log in to Docker Hub"
+        if: steps.wanted.outputs.wanted == 'true' && env.DOCKER_BUILT == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # The tag is not SemVer, so the BlueOS Bazaar does not list it and the
+      # latest tag does not move
+      - name: "Publish Docker image"
+        if: steps.wanted.outputs.wanted == 'true' && env.DOCKER_BUILT == 'true'
+        run: |
+          # Copy every platform in the archive. Run skopeo from its image, so
+          # its version does not depend on the runner.
+          docker run --rm \
+            -v "$PWD/image.tar:/image.tar:ro" \
+            -v "$HOME/.docker/config.json:/auth.json:ro" \
+            quay.io/skopeo/stable:v1.13 \
+            copy --all --dest-authfile /auth.json \
+            oci-archive:/image.tar "docker://${DOCKER_REPO}:${tag}"
+
+          echo "docker_image=${DOCKER_REPO}:${tag}" >> "$GITHUB_ENV"
+          echo "Published \`${DOCKER_REPO}:${tag}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Report missing Docker image"
+        if: steps.wanted.outputs.wanted == 'true' && env.DOCKER_BUILT != 'true'
+        run: |
+          echo "::warning::The Docker image did not build, so only the release archive was published"
+
       # Keep one comment per PR and edit it on every push
       - name: "Comment install command"
         if: steps.wanted.outputs.wanted == 'true' && github.event_name == 'pull_request'
@@ -174,9 +266,18 @@ jobs:
           \`\`\`sh
           curl -s ${install_url} | sudo bash -s ${tag}
           \`\`\`
-
-          Rebuilt on every push. Closing this pull request deletes the preview.
           EOF
+
+          if [ -n "${docker_image:-}" ]; then
+            cat >> comment.md <<EOF
+
+          **BlueOS:** In Extensions, add a custom extension with image \`${DOCKER_REPO}\`, tag \`${tag}\`, and the settings in [\`docker/blueos.json\`](https://github.com/${GH_REPO}/blob/${BUILD_SHA}/docker/blueos.json). Use the identifier \`deepwaterexploration.dwe_os_2\` to replace the installed extension.
+          EOF
+          else
+            printf '\n**BlueOS:** The Docker image did not build for this push.\n' >> comment.md
+          fi
+
+          printf '\nRebuilt on every push. Closing this pull request deletes the preview.\n' >> comment.md
 
           COMMENT_ID="$(gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" --paginate \
             --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${MARKER}\"))) | .id" | head -n 1)"
@@ -203,6 +304,9 @@ jobs:
       GH_REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       PREVIEW_BUCKET: ${{ vars.PREVIEW_BUCKET }}
+      DOCKER_REPO: deepwaterexploration/dwe_os_2
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
 
     steps:
       - name: "Authenticate to Google Cloud"
@@ -223,6 +327,36 @@ jobs:
             gcloud storage rm --recursive "$PREFIX"
           fi
           gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${TAG}" >/dev/null 2>&1 || true
+
+          # Docker Hub's access token reference says the
+          # /v2/namespaces/{namespace}/repositories/ routes can delete tags,
+          # but its API reference gives no DELETE path. Try that route, then
+          # the legacy /v2/repositories/ route, which accepts personal access
+          # tokens but not organization access tokens. The token needs delete
+          # permission. Do not fail the cleanup if the delete fails, so the
+          # rest still runs.
+          HUB_TOKEN="$(jq -n --arg id "$DOCKER_USERNAME" --arg secret "$DOCKER_PASSWORD" '{identifier: $id, secret: $secret}' \
+            | curl -sS -X POST https://hub.docker.com/v2/auth/token -H "Content-Type: application/json" -d @- \
+            | jq -r '.access_token // empty')" || true
+          if [ -z "$HUB_TOKEN" ]; then
+            echo "::warning::Could not log in to Docker Hub; delete ${DOCKER_REPO}:${TAG} by hand"
+          else
+            echo "::add-mask::${HUB_TOKEN}"
+            STATUS=""
+            for URL in \
+              "https://hub.docker.com/v2/namespaces/${DOCKER_REPO%%/*}/repositories/${DOCKER_REPO#*/}/tags/${TAG}" \
+              "https://hub.docker.com/v2/repositories/${DOCKER_REPO}/tags/${TAG}"; do
+              STATUS="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+                -H "Authorization: Bearer ${HUB_TOKEN}" "$URL")" || true
+              if [ "$STATUS" = "200" ] || [ "$STATUS" = "204" ]; then
+                break
+              fi
+            done
+            # 404 from both: no image was published for this pull request
+            if [ "$STATUS" != "200" ] && [ "$STATUS" != "204" ] && [ "$STATUS" != "404" ]; then
+              echo "::warning::Could not delete ${DOCKER_REPO}:${TAG} (HTTP ${STATUS}); delete it by hand"
+            fi
+          fi
 
           MARKER="<!-- preview-release -->"
           COMMENT_ID="$(gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" --paginate \

@@ -67,7 +67,7 @@ The image will be found in the deploy folder. The latest release from github wil
 
 ## Preview Builds
 
-Every pull request can be installed before it is merged. The [Preview Release](.github/workflows/preview-release.yml) workflow builds the pull request merged into its base branch and uploads it to Google Cloud Storage as `previews/pr-<number>/release.tar.gz`, so previews do not appear on the Releases page. It also comments the install command on the pull request:
+Every pull request can be installed before it is merged. The [Preview Release](.github/workflows/preview-release.yml) workflow builds the head of the pull request and uploads it to Google Cloud Storage as `previews/pr-<number>/release.tar.gz`, so previews do not appear on the Releases page. It also comments the install command on the pull request:
 
 ```sh
 curl -s https://raw.githubusercontent.com/DeepwaterExploration/dweOS/main/install.sh | sudo bash -s preview-pr-<number>
@@ -76,7 +76,9 @@ curl -s https://raw.githubusercontent.com/DeepwaterExploration/dweOS/main/instal
 - The version badge shows the build as a preview, for example `v0.7.7-pr556.a1b2c3d`.
 - Every push to the pull request rebuilds the preview in place.
 - Closing or merging the pull request deletes the preview.
-- Previews are only built for branches in this repository, not forks, and are not published for BlueOS.
+- Previews are only built for branches in this repository, not forks.
+
+The workflow also pushes the BlueOS extension image to Docker Hub as `deepwaterexploration/dwe_os_2:preview-pr-<number>`. To test it on BlueOS, add a custom extension in Extensions with that image and tag, and the settings in [`docker/blueos.json`](docker/blueos.json). The tag is not a version number, so the BlueOS Bazaar does not list it. Closing the pull request tries to delete the tag, and the workflow shows a warning if Docker Hub refuses.
 
 To return to the latest stable release, run the install command without a tag.
 

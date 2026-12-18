@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.9.1] - 2026-12-18
+
+### Features
+
+- *(cameras)* Add support for simultaneous DWVO stream / record
+
+### Bug Fixes
+
+- *(frontend)* Link previews to updated versions
+- *(cameras)* Set exit_event on stream stop
+- *(frontend)* Fix security vulnerabilities from dependencies
+- *(frontend)* Fix security vulnerabilities from vite
+- *(cameras)* Ensure inactive controls aren't written to
+
+### Miscellaneous Tasks
+
+- *(blueos)* Update extension description for BlueOS
+
 ## [0.9.0] - 2026-11-03
 
 ### Features
